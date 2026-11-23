@@ -236,15 +236,15 @@
       <div class="input-grid">
         <div class="field">
           <label>Fear &amp; Greed Index</label>
-          <input type="number" id="in_fearGreed" min="0" max="100" value="21">
+          <input type="number" id="in_fearGreed" min="0" max="100" value="10">
         </div>
         <div class="field">
           <label>원화 예수금 (KRW)</label>
-          <input type="number" id="in_krwAcc" value="18407">
+          <input type="number" id="in_krwAcc" value="19972">
         </div>
         <div class="field">
           <label>달러 예수금 (USD)</label>
-          <input type="number" id="in_usdAcc" value="33.66">
+          <input type="number" id="in_usdAcc" value="3.91">
         </div>
         <div class="field wide">
           <label>Twelve Data API Key (<a href="https://twelvedata.com/" target="_blank" style="color:var(--accent);">무료 발급</a>)</label>
@@ -337,6 +337,7 @@
       </div>
       <div class="assump">
         ※ 종목별 목표금액은 전체 포트폴리오(totalValue) 기준으로 먼저 계산합니다.<br>
+        달러·원화는 바꾸지 않고, 각 화폐 풀 안의 SPY·EPI·QLD 비중을 같게 맞춥니다.<br>
 
       </div>
     </div>
@@ -361,15 +362,15 @@ function proxied(targetUrl){
    0. 종목 메타데이터 (parentTicker, 화폐, 헷지 여부)
    ========================================================== */
 var stockMeta = [
-  {"name":"SPY",      "ticker":"SPYM",   count:399,  dollerYn:"Y", parentTicker:"SPY", hedged:false},
-  {"name":"BND",      "ticker":"BND",    count:456,  dollerYn:"Y", parentTicker:"BND", hedged:false},
+  {"name":"SPY",      "ticker":"SPYM",   count:417,  dollerYn:"Y", parentTicker:"SPY", hedged:false},
+  {"name":"BND",      "ticker":"BND",    count:430,  dollerYn:"Y", parentTicker:"BND", hedged:false},
   {"name":"EPI",      "ticker":"EPI",    count:278,  dollerYn:"Y", parentTicker:"EPI", hedged:false},
-  {"name":"LOW",      "ticker":"XLE",    count:243,  dollerYn:"Y", parentTicker:"LOW", hedged:false},
+  {"name":"LOW",      "ticker":"XLE",    count:249,  dollerYn:"Y", parentTicker:"LOW", hedged:false},
   {"name":"QLD",      "ticker":"QLD",    count:0,    dollerYn:"Y", parentTicker:"QLD", hedged:false},
-  {"name":"spykr",    "ticker":"379800", count:5675, dollerYn:"N", parentTicker:"SPY", hedged:false},
+  {"name":"spykr",    "ticker":"379800", count:1540+2097, dollerYn:"N", parentTicker:"SPY", hedged:false},
   {"name":"spykr[h]", "ticker":"449180", count:0, dollerYn:"N", parentTicker:"SPY", hedged:true},
-  {"name":"epikr",    "ticker":"453810", count:630, dollerYn:"N", parentTicker:"EPI", hedged:false},
-  {"name":"qldkr",    "ticker":"418660", count:0,    dollerYn:"N", parentTicker:"QLD", hedged:false},
+  {"name":"epikr",    "ticker":"453810", count:0, dollerYn:"N", parentTicker:"EPI", hedged:false},
+  {"name":"qldkr",    "ticker":"418660", count:794+1046,    dollerYn:"N", parentTicker:"QLD", hedged:false},
   {"name":"qldkr[h]", "ticker":"409820", count:0,    dollerYn:"N", parentTicker:"QLD", hedged:true}
 ];
 
@@ -817,24 +818,18 @@ function computeRebalance(stocks, etfNames, etfRatio, exchangeRate, krwAcc, usdA
   if (fxFromKrwToUsd > 1) { fxInfo = { amountKRW: fxFromKrwToUsd, direction: 'KRW_TO_USD' }; }
   else if (fxFromUsdToKrw > 1) { fxInfo = { amountKRW: fxFromUsdToKrw, direction: 'USD_TO_KRW' }; }
 
-  /* 3단계: 양쪽 화폐에 다 있는 종목(SPY, EPI, QLD)은 "현재 보유 중인 달러:원화 비율"을
-     유지하는 방향으로 1차 배정한 뒤, 남은 예산(remainUsd/remainKrw)에 정확히 맞도록 스케일링.
-     이렇게 하면 화폐 간 실제 이동(교환) 없이 목표금액 합계가 각 화폐 풀 총액과 정확히 일치한다. */
+  /* 3단계: 양쪽 화폐에 다 있는 종목(SPY, EPI, QLD)은 지금 어디에 들고 있든
+     같은 비중으로 나눈다. 달러 풀에 남는 돈과 원화 풀에 남는 돈이 다르면
+     그 비율만 따르고, 화폐를 서로 바꾸지는 않는다.
+     그래서 QLD를 원화로만 가지고 있어도 달러 풀이 있으면 달러 QLD도 같이 산다. */
   var flexible = etfInfo.filter(function(e){ return e.hasUsd && e.hasKrw; });
-  var provUsdSum = 0;
+  var flexSum = 0;
+  flexible.forEach(function(e){ flexSum += e.T; });
+  var usdShare = flexSum > 0 ? remainUsd / flexSum : 0;
+  if (usdShare < 0) usdShare = 0;
+  if (usdShare > 1) usdShare = 1;
   flexible.forEach(function(e){
-    var totalCur = e.curUsd + e.curKrw;
-    var usdShare = totalCur > 0 ? e.curUsd / totalCur : 0.5;
-    e.provUsd = e.T * usdShare;
-    e.provKrw = e.T - e.provUsd;
-    provUsdSum += e.provUsd;
-  });
-  flexible.forEach(function(e){
-    if (provUsdSum > 0) {
-      e.usdTarget = e.provUsd * (remainUsd / provUsdSum);
-    } else {
-      e.usdTarget = flexible.length > 0 ? remainUsd / flexible.length : 0;
-    }
+    e.usdTarget = e.T * usdShare;
     e.krwTarget = e.T - e.usdTarget;
   });
 
