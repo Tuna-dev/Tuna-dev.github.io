@@ -626,23 +626,35 @@ async function fetchTwelveDataPrice(ticker, apiKey) {
   }
 }
 
-async function fetchTwelveData52WeekHigh(ticker, apiKey) {
+async function fetchTwelveDataQuotes(tickers, apiKey) {
+  var symbols = tickers.filter(Boolean);
+  var out = {};
+  if (!symbols.length || !apiKey) return out;
   try {
-    var url = 'https://api.twelvedata.com/time_series?symbol=' + encodeURIComponent(ticker) + '&interval=1week&outputsize=52&apikey=' + encodeURIComponent(apiKey);
+    var url = 'https://api.twelvedata.com/quote?symbol=' + encodeURIComponent(symbols.join(',')) + '&apikey=' + encodeURIComponent(apiKey);
     var res = await fetch(url);
     var data = await res.json();
-    if (!data.values) {
-      console.error('Twelve Data 52주 시세 조회 실패:', ticker, data);
-      return null;
+    if (!res.ok || data.status === 'error' || (data.code && !data.symbol && !data[symbols[0]])) {
+      console.error('Twelve Data quote 조회 실패:', res.status, data.code || '', data.message || data);
+      return out;
     }
-    var high = data.values.reduce(function(m, v){
-      var h = parseFloat(v.high);
-      return isNaN(h) ? m : Math.max(m, h);
-    }, -Infinity);
-    return high === -Infinity ? null : high;
+    symbols.forEach(function (ticker) {
+      var row = symbols.length === 1 ? data : data[ticker];
+      if (!row || row.status === 'error') {
+        console.error('Twelve Data quote 조회 실패:', ticker, (row && row.message) || row || '응답 없음');
+        return;
+      }
+      var high = row.fifty_two_week && parseFloat(row.fifty_two_week.high);
+      var price = parseFloat(row.close);
+      out[ticker] = {
+        price: isNaN(price) ? null : price,
+        high52: (!isNaN(high) && high > 0) ? high : null
+      };
+    });
+    return out;
   } catch (e) {
-    console.error('Twelve Data 52주 조회 실패:', ticker, e);
-    return null;
+    console.error('Twelve Data quote 조회 실패:', symbols.join(','), e);
+    return out;
   }
 }
 
@@ -1022,10 +1034,11 @@ async function init() {
     recPrice = await fetchTwelveDataPrice(recTicker, apiKey);
   }
 
-  // QQQ 현재가·52주 고점이 둘 다 있을 때만 하락률을 쓴다. QLD 52주 고점은 탈출가로 표시한다.
-  var qqqPrice = apiKey ? await fetchTwelveDataPrice('QQQ', apiKey) : null;
-  var qqqHigh52 = apiKey ? await fetchTwelveData52WeekHigh('QQQ', apiKey) : null;
-  var qldHigh52 = apiKey ? await fetchTwelveData52WeekHigh('QLD', apiKey) : null;
+  // QQQ 현재가·52주 고점과 QLD 52주 고점을 시세 한 번으로 받는다.
+  var quotes = apiKey ? await fetchTwelveDataQuotes(['QQQ', 'QLD'], apiKey) : {};
+  var qqqPrice = quotes.QQQ ? quotes.QQQ.price : null;
+  var qqqHigh52 = quotes.QQQ ? quotes.QQQ.high52 : null;
+  var qldHigh52 = quotes.QLD ? quotes.QLD.high52 : null;
   var qqqDataOk = qqqPrice > 0 && qqqHigh52 > 0;
 
   var exchangeRate = await fetchExchangeRate();
@@ -1055,31 +1068,42 @@ async function init() {
   document.getElementById('totalValueDisplay').textContent = '₩ ' + Math.round(totalValue).toLocaleString();
   document.getElementById('lastUpdated').textContent = new Date().toLocaleString('ko-KR');
 
-  // 급락: 계산할 때마다 현재 QQQ 52주 고점 대비 현재가가 -20% 이하인지 비교
+  // 급락: QLD를 이미 들고 있거나, QQQ가 52주 고점 대비 -20% 이하면 급락이다.
+  // 전고점(하락률 0%)에 닿기 전에는 이미 산 QLD를 팔지 않는다. 목표가 더 크면 더 산다.
   localStorage.removeItem('abroad2_dropped_active');
   localStorage.removeItem('abroad2_dropped_qqq_high');
+  var holdsQld = stockMeta.some(function (s) {
+    return s.parentTicker === 'QLD' && Number(s.count) > 0;
+  });
   var isDroppedCase = false;
   var drop = NaN;
+  var escapeEl = document.getElementById("escape");
 
   if (!qqqDataOk) {
-    document.getElementById("escape").textContent = '하락률 조회 실패';
+    isDroppedCase = holdsQld;
+    escapeEl.textContent = holdsQld ? '하락률 조회 실패 · 보유 QLD 유지' : '하락률 조회 실패';
   } else {
     drop = dropPct(qqqPrice, qqqHigh52);
-    isDroppedCase = drop <= -20;
+    isDroppedCase = drop < 0 && (holdsQld || drop <= -20);
     if (isDroppedCase) {
-      document.getElementById("escape").textContent = qldHigh52 > 0
-        ? qldHigh52.toFixed(2)
-        : 'QLD 고점 조회 실패';
+      escapeEl.textContent = (qldHigh52 > 0 ? qldHigh52.toFixed(2) : 'QLD 고점 조회 실패')
+        + ' · QQQ ' + drop.toFixed(2) + '% · 보유 QLD 유지';
+    } else if (drop >= 0) {
+      escapeEl.textContent = '전고점 도달 ' + drop.toFixed(2) + '%';
     } else {
-      document.getElementById("escape").textContent = drop.toFixed(2) + '% (기준 미도달)';
+      escapeEl.textContent = drop.toFixed(2) + '% (기준 미도달)';
     }
   }
 
   if (isDroppedCase) {
-    var riskTakeRatio = drop * -2 / 100;
+    var qldAmount = parentAmounts.QLD || 0;
+    var currentQldRatio = totalValue > 0 && qldAmount > 0 ? qldAmount / totalValue : 0;
+    var riskTakeRatio = 0;
+    if (qqqDataOk && drop < 0) riskTakeRatio = Math.min(1, Math.max(0, drop * -2 / 100));
+    var qldRatio = Math.min(1, Math.max(currentQldRatio, riskTakeRatio));
     for (var i = 0; i < etfRatio.length; i++) {
-      if (etfName[i] === "SPY") etfRatio[i] = 1 - riskTakeRatio;
-      else if (etfName[i] === "QLD") etfRatio[i] = riskTakeRatio;
+      if (etfName[i] === "SPY") etfRatio[i] = 1 - qldRatio;
+      else if (etfName[i] === "QLD") etfRatio[i] = qldRatio;
       else etfRatio[i] = 0;
     }
   }
